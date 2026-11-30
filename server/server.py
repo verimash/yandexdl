@@ -2643,6 +2643,11 @@ STATUS_HTML = r"""<!doctype html>
     <button id="btnThreads">Применить</button>
     <button id="btnRetry">Повторить ошибки</button>
   </div>
+  <div class="controls" style="margin-top:4px">
+    <button id="btnHarvest">Собрать всю ленту с Диска</button>
+    <button id="btnHarvestStop">Стоп</button>
+    <span class="mut" id="harvestText"></span>
+  </div>
   <div class="mut" id="dir"></div>
   <div class="controls" style="margin-top:4px">
     <span class="mut">папка для файлов (общая для фото и видео):</span>
@@ -2930,12 +2935,36 @@ STATUS_HTML = r"""<!doctype html>
     $('vFailed').replaceChildren(...s.recent_failed.map(f => row(el('span', 'mono', f.name), el('span', 'err', f.error || ''), fmtTime(f.at))));
   }
 
+  function renderHarvest(h) {
+    const running = h.state === 'running' || h.state === 'stopping';
+    $('btnHarvest').disabled = running;
+    $('btnHarvestStop').disabled = h.state !== 'running';
+    if (!h.clusters_total && !running && !h.message) {
+      $('harvestText').textContent = 'Сбор без прокрутки браузера: сервер сам запросит все кластеры ленты (нужна авторизация Диска в приложении).';
+      return;
+    }
+    const parts = [];
+    if (h.clusters_total) parts.push(`кластеров ${h.clusters_done}/${h.clusters_total}`);
+    if (h.photos_total) parts.push(`фото ${h.photos_done}/${h.photos_total}`);
+    if (h.new_items) parts.push(`новых ${h.new_items}`);
+    if (h.requests) parts.push(`запросов ${h.requests}`);
+    if (running && h.elapsed) parts.push(`${h.elapsed} с`);
+    let text = (h.phase ? h.phase + ' · ' : '') + parts.join(' · ');
+    if (h.message) text += (text ? ' — ' : '') + h.message;
+    if (h.errors && h.errors.length) text += ' | ' + h.errors.join('; ');
+    $('harvestText').textContent = text;
+  }
+
   let busy = false;
   async function refresh() {
     if (busy) return; busy = true;
     try {
-      if (tab === 'photo') render(await api('/api/dl/status'));
-      else renderV(await api('/api/vd/status'));
+      if (tab === 'photo') {
+        const [s, h] = await Promise.all([api('/api/dl/status'), api('/api/harvest/status')]);
+        render(s); renderHarvest(h);
+      } else {
+        renderV(await api('/api/vd/status'));
+      }
     } catch (e) { /* сервер перезапускается */ }
     busy = false;
   }
@@ -2943,6 +2972,8 @@ STATUS_HTML = r"""<!doctype html>
   $('btnStop').onclick = async () => { await api('/api/dl/stop', {}); refresh(); };
   $('btnThreads').onclick = async () => { await api('/api/dl/threads', { threads: parseInt($('threads').value, 10) }); $('threads').blur(); refresh(); };
   $('btnRetry').onclick = async () => { await api('/api/dl/retry-failed', {}); refresh(); };
+  $('btnHarvest').onclick = async () => { const r = await api('/api/harvest/start', { mode: 'all' }); if (r.error) alert(r.error); refresh(); };
+  $('btnHarvestStop').onclick = async () => { await api('/api/harvest/stop', {}); refresh(); };
   $('btnDirApply').onclick = async () => {
     $('dirMsg').textContent = 'проверяю...';
     const r = await api('/api/settings/files-dir', { dir: $('dirInput').value });
