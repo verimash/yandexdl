@@ -1708,6 +1708,24 @@ class Downloader:
                 self._set_item(path, "done", size=size, file=rel, nbytes=nbytes, attempts=attempts)
                 self._on_result(True, nbytes)
                 return
+
+            # Подписанные ссылки из снимка могли протухнуть (403): берём свежую через models-v2.
+            if not self.stop_event.is_set():
+                try:
+                    fresh = get_download_url(path)
+                except (AuthError, VideoError) as e:
+                    attempts.append(f"свежая ссылка: {e}")
+                else:
+                    prog.update(size="ORIGINAL", bytes=0, total=None,
+                                attempt=len(order) + 1, of=len(order) + 1)
+                    try:
+                        rel, nbytes = self._fetch(path, name, day, "ORIGINAL", fresh, prog)
+                    except Exception as e:  # noqa: BLE001
+                        attempts.append(f"ORIGINAL (свежая ссылка): {short_err(e)}")
+                    else:
+                        self._set_item(path, "done", size="ORIGINAL", file=rel, nbytes=nbytes, attempts=attempts)
+                        self._on_result(True, nbytes)
+                        return
             self._record_fail(path, "; ".join(attempts), attempts)
         except Aborted:
             self._set_item(path, None)
