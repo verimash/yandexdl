@@ -358,7 +358,7 @@ def upsert_resource(c, r, ts):
     )
 
 
-def ingest(payload: dict):
+def ingest(payload: dict, reconcile=True):
     ts = now_iso()
     clusters = (payload.get("clusters") or {}).get("fetched") or []
     resources = (payload.get("resources") or {}).get("fetched") or []
@@ -391,8 +391,10 @@ def ingest(payload: dict):
         after = c.execute("SELECT COUNT(*) FROM items").fetchone()[0]
 
     # Если данные о файле появились уже после запуска, тоже проверяем, не лежит ли
-    # он на диске с предыдущего запуска/версии программы.
-    reconcile_existing_downloads(affected_paths)
+    # он на диске с предыдущего запуска/версии программы. Харвестеру это не нужно:
+    # он заливает тысячи путей пачками, а сверка с диском — дорогая.
+    if reconcile:
+        reconcile_existing_downloads(affected_paths)
 
     return {
         "clusters": len(clusters),
@@ -591,6 +593,255 @@ def get_download_url(path: str) -> str:
         err = find_key(data, "error") or find_key(data, "code") or data
         raise VideoError("Яндекс не вернул ссылку: " + json.dumps(err, ensure_ascii=False)[:200])
     return "https:" + url if url.startswith("//") else url
+
+
+# ---------------------------------------------------------------- сбор ленты фото (без прокрутки)
+
+HARVEST_BATCH = 25          # кластеров в одном запросе (веб-клиент берёт по 100)
+HARVEST_RETRIES = 3         # попыток на запрос при сетевых ошибках
+HARVEST_TIMEOUT = 90        # сек на один запрос
+HARVEST_PAUSE = 0.15        # пауза между запросами, сек
+HARVEST_RETRY_SHORT = 2     # сколько раз дозапрашивать кластер, если ресурсов меньше, чем в снапшоте
+
+
+class HarvestError(Exception):
+    """Сбор ленты не удался: нет авторизации, сессия протухла или API ответил ошибкой."""
+
+
+class Harvester:
+    """Тянет все кластеры ленты «Фото» напрямую через models-v2.
+
+    Прокрутка браузера не нужна: повторяем запросы веб-клиента теми же куками и sk,
+    что у загрузчика (photo-init-snapshot → photo-get-snapshot →
+    photo-get-clusters-with-resources), и складываем результат в SQLite через ingest().
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.state = "idle"          # idle / running / stopping / done / error
+        self.mode = "all"            # all — обновить всё (свежие ссылки), missing — только недобранное
+        self.phase = ""
+        self.message = ""
+        self.started = None
+        self.finished = None
+        self.clusters_total = 0
+        self.clusters_done = 0
+        self.photos_total = 0
+        self.photos_done = 0
+        self.new_items = 0
+        self.requests = 0
+        self.errors = []
+
+    # ---------- управление
+
+    def _alive(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def state_name(self):
+        if self._alive():
+            return "stopping" if self.stop_event.is_set() else "running"
+        return self.state
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "state": self.state_name(),
+                "mode": self.mode,
+                "phase": self.phase,
+                "message": self.message,
+                "started": self.started,
+                "finished": self.finished,
+                "elapsed": int(time.time() - self._started_ts) if getattr(self, "_started_ts", None) else 0,
+                "clusters_total": self.clusters_total,
+                "clusters_done": self.clusters_done,
+                "photos_total": self.photos_total,
+                "photos_done": self.photos_done,
+                "new_items": self.new_items,
+                "requests": self.requests,
+                "errors": list(self.errors[-5:]),
+            }
+
+    def start(self, mode="all"):
+        with self.lock:
+            if self._alive():
+                return {"ok": False, "error": "сбор уже идёт"}
+            self.state = "running"
+            self.mode = "missing" if mode == "missing" else "all"
+            self.phase = "подготовка"
+            self.message = ""
+            self.started = now_iso()
+            self._started_ts = time.time()
+            self.finished = None
+            self.clusters_total = self.clusters_done = 0
+            self.photos_total = self.photos_done = 0
+            self.new_items = 0
+            self.requests = 0
+            self.errors = []
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self._run, name="harvest", daemon=True)
+            self.thread.start()
+        return {"ok": True}
+
+    def stop(self):
+        self.stop_event.set()
+        if self._alive():
+            with self.lock:
+                self.state = "stopping"
+        return {"ok": True, "state": self.state_name()}
+
+    # ---------- внутреннее
+
+    def _set(self, **kw):
+        with self.lock:
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    def _finish(self, state, message):
+        with self.lock:
+            self.state = state
+            self.message = message
+            self.finished = now_iso()
+            self.phase = ""
+
+    def _post(self, a, method, params):
+        cid = a["connection_id"] or ""
+        cid = (cid[:-3] + f"{random.randint(0, 999):03d}") if len(cid) > 6 else str(int(time.time() * 1000))
+        body = {"sk": a["sk"], "connection_id": cid, "apiMethod": method, "requestParams": params}
+        headers = {
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Cookie": "; ".join(f"{n}={v}" for n, v in a["cookies"]),
+            "User-Agent": a["user_agent"] or USER_AGENT,
+            "Origin": API_BASE,
+            "Referer": API_BASE + "/client/photo",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        last = ""
+        text = None
+        for attempt in range(1, HARVEST_RETRIES + 1):
+            if self.stop_event.is_set():
+                raise Aborted()
+            req = urllib.request.Request(API_BASE + "/models-v2?m=" + method,
+                                         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                         method="POST", headers=headers)
+            try:
+                with self.opener.open(req, timeout=HARVEST_TIMEOUT) as resp:
+                    text = resp.read().decode("utf-8", "replace")
+                break
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    raise HarvestError(f"Яндекс ответил HTTP {e.code}: сессия или sk протухли — "
+                                       "обнови страницу Диска в приложении и повтори")
+                last = f"HTTP {e.code}"
+            except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+                last = short_err(e)
+            time.sleep(0.5 * attempt)
+        if text is None:
+            raise HarvestError(f"{method}: {last}")
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise HarvestError("Яндекс вернул не JSON (скорее всего, сессия протухла)")
+
+    def _snapshot(self, a):
+        init = self._post(a, "intapi/photo-init-snapshot", {})
+        pid = init.get("photoslice_id") if isinstance(init, dict) else None
+        if not pid:
+            raise HarvestError("photo-init-snapshot не вернул photoslice_id")
+        snap = self._post(a, "intapi/photo-get-snapshot", {"id": pid, "locale": "ru"})
+        items = snap.get("items") if isinstance(snap, dict) else None
+        if not items:
+            raise HarvestError("в снапшоте ленты нет кластеров")
+        return pid, [c for c in items if c.get("id") and int(c.get("size") or 0) > 0]
+
+    def _pending(self, clusters):
+        """Всё или только кластеры, по которым ещё нет полного набора ресурсов."""
+        if self.mode == "all":
+            return list(clusters)
+        have = {}
+        with db() as c:
+            for r in c.execute("SELECT cluster_id, COUNT(*) AS n, SUM(raw IS NOT NULL) AS raw "
+                               "FROM items WHERE cluster_id IS NOT NULL GROUP BY cluster_id"):
+                have[r["cluster_id"]] = int(r["raw"] or 0)
+        return [cl for cl in clusters if have.get(cl["id"], 0) < int(cl.get("size") or 0)]
+
+    def _fetch_chunk(self, a, pid, chunk):
+        clusters = {cl["id"]: {"range": [0, max(0, int(cl.get("size") or 1) - 1)]} for cl in chunk}
+        data = self._post(a, "intapi/photo-get-clusters-with-resources",
+                          {"photosliceId": pid, "clusters": clusters, "hideScreenshots": False})
+        self.requests += 1
+        got_clusters = ((data.get("clusters") or {}).get("fetched") or []) if isinstance(data, dict) else []
+        got_resources = ((data.get("resources") or {}).get("fetched") or []) if isinstance(data, dict) else []
+        return {"clusters": {"fetched": got_clusters}, "resources": {"fetched": got_resources}}
+
+    def _run(self):
+        try:
+            a = load_auth()
+            if not a["cookies"] or not a["sk"]:
+                raise HarvestError("нет данных авторизации: открой Яндекс Диск в приложении "
+                                   "и обнови страницу, чтобы передались куки и sk")
+            self._set(phase="читаю снапшот ленты")
+            pid, clusters = self._snapshot(a)
+            pending = self._pending(clusters)
+            self._set(clusters_total=len(clusters),
+                      photos_total=sum(int(c.get("size") or 0) for c in clusters),
+                      phase=f"кластеров к сбору: {len(pending)}")
+            if not pending:
+                self._finish("done", "всё уже собрано")
+                return
+
+            attempts = {cl["id"]: 1 for cl in pending}
+            seen_ids = set()
+            queue = [pending[i:i + HARVEST_BATCH] for i in range(0, len(pending), HARVEST_BATCH)]
+            while queue:
+                if self.stop_event.is_set():
+                    raise Aborted()
+                chunk = queue.pop(0)
+                payload = self._fetch_chunk(a, pid, chunk)
+                res = ingest(payload, reconcile=False)
+                seen_ids.update(cl["id"] for cl in chunk)
+                self._set(clusters_done=len(seen_ids),
+                          photos_done=self.photos_done + len(payload["resources"]["fetched"]),
+                          new_items=self.new_items + res["new_items"])
+
+                got = {}
+                for r in payload["resources"]["fetched"]:
+                    got[r.get("clusterId")] = got.get(r.get("clusterId"), 0) + 1
+                for cl in chunk:
+                    want = int(cl.get("size") or 0)
+                    if got.get(cl["id"], 0) >= want:
+                        continue
+                    if attempts.get(cl["id"], 1) >= HARVEST_RETRY_SHORT:
+                        with self.lock:
+                            if len(self.errors) < 200:
+                                self.errors.append(f"{cl['id']}: получено {got.get(cl['id'], 0)} из {want}")
+                        continue
+                    attempts[cl["id"]] = attempts.get(cl["id"], 1) + 1
+                    queue.append([cl])
+                time.sleep(HARVEST_PAUSE)
+
+            if self.stop_event.is_set():
+                self._finish("idle", "остановлено пользователем")
+            else:
+                self._finish("done", f"собрано кластеров: {self.clusters_done}, фото: {self.photos_done}")
+        except Aborted:
+            self._finish("idle", "остановлено пользователем")
+        except HarvestError as e:
+            self._finish("error", str(e))
+        except Exception as e:  # noqa: BLE001
+            self._finish("error", f"{type(e).__name__}: {e}")
+
+    @property
+    def opener(self):
+        # отдельное соединение, чтобы не мешать загрузчику
+        if getattr(self, "_opener", None) is None:
+            self._opener = build_opener()
+        return self._opener
+
+
+HARVEST = Harvester()
 
 
 # ---------------------------------------------------------------- queries
@@ -1457,6 +1708,24 @@ class Downloader:
                 self._set_item(path, "done", size=size, file=rel, nbytes=nbytes, attempts=attempts)
                 self._on_result(True, nbytes)
                 return
+
+            # Подписанные ссылки из снимка могли протухнуть (403): берём свежую через models-v2.
+            if not self.stop_event.is_set():
+                try:
+                    fresh = get_download_url(path)
+                except (AuthError, VideoError) as e:
+                    attempts.append(f"свежая ссылка: {e}")
+                else:
+                    prog.update(size="ORIGINAL", bytes=0, total=None,
+                                attempt=len(order) + 1, of=len(order) + 1)
+                    try:
+                        rel, nbytes = self._fetch(path, name, day, "ORIGINAL", fresh, prog)
+                    except Exception as e:  # noqa: BLE001
+                        attempts.append(f"ORIGINAL (свежая ссылка): {short_err(e)}")
+                    else:
+                        self._set_item(path, "done", size="ORIGINAL", file=rel, nbytes=nbytes, attempts=attempts)
+                        self._on_result(True, nbytes)
+                        return
             self._record_fail(path, "; ".join(attempts), attempts)
         except Aborted:
             self._set_item(path, None)
@@ -2247,6 +2516,23 @@ def api_dl_retry_failed():
     return jsonify(ok=True, reset=DL.retry_failed())
 
 
+@app.get("/api/harvest/status")
+def api_harvest_status():
+    return jsonify(HARVEST.snapshot())
+
+
+@app.post("/api/harvest/start")
+def api_harvest_start():
+    body = request.get_json(silent=True) or {}
+    res = HARVEST.start(body.get("mode") or "all")
+    return jsonify(res), (200 if res.get("ok") else 409)
+
+
+@app.post("/api/harvest/stop")
+def api_harvest_stop():
+    return jsonify(HARVEST.stop())
+
+
 @app.get("/api/vd/status")
 def api_vd_status():
     return jsonify(VD.snapshot())
@@ -2356,6 +2642,11 @@ STATUS_HTML = r"""<!doctype html>
     <input id="threads" type="number" min="1" max="32" value="8">
     <button id="btnThreads">Применить</button>
     <button id="btnRetry">Повторить ошибки</button>
+  </div>
+  <div class="controls" style="margin-top:4px">
+    <button id="btnHarvest">Собрать всю ленту с Диска</button>
+    <button id="btnHarvestStop">Стоп</button>
+    <span class="mut" id="harvestText"></span>
   </div>
   <div class="mut" id="dir"></div>
   <div class="controls" style="margin-top:4px">
@@ -2644,12 +2935,36 @@ STATUS_HTML = r"""<!doctype html>
     $('vFailed').replaceChildren(...s.recent_failed.map(f => row(el('span', 'mono', f.name), el('span', 'err', f.error || ''), fmtTime(f.at))));
   }
 
+  function renderHarvest(h) {
+    const running = h.state === 'running' || h.state === 'stopping';
+    $('btnHarvest').disabled = running;
+    $('btnHarvestStop').disabled = h.state !== 'running';
+    if (!h.clusters_total && !running && !h.message) {
+      $('harvestText').textContent = 'Сбор без прокрутки браузера: сервер сам запросит все кластеры ленты (нужна авторизация Диска в приложении).';
+      return;
+    }
+    const parts = [];
+    if (h.clusters_total) parts.push(`кластеров ${h.clusters_done}/${h.clusters_total}`);
+    if (h.photos_total) parts.push(`фото ${h.photos_done}/${h.photos_total}`);
+    if (h.new_items) parts.push(`новых ${h.new_items}`);
+    if (h.requests) parts.push(`запросов ${h.requests}`);
+    if (running && h.elapsed) parts.push(`${h.elapsed} с`);
+    let text = (h.phase ? h.phase + ' · ' : '') + parts.join(' · ');
+    if (h.message) text += (text ? ' — ' : '') + h.message;
+    if (h.errors && h.errors.length) text += ' | ' + h.errors.join('; ');
+    $('harvestText').textContent = text;
+  }
+
   let busy = false;
   async function refresh() {
     if (busy) return; busy = true;
     try {
-      if (tab === 'photo') render(await api('/api/dl/status'));
-      else renderV(await api('/api/vd/status'));
+      if (tab === 'photo') {
+        const [s, h] = await Promise.all([api('/api/dl/status'), api('/api/harvest/status')]);
+        render(s); renderHarvest(h);
+      } else {
+        renderV(await api('/api/vd/status'));
+      }
     } catch (e) { /* сервер перезапускается */ }
     busy = false;
   }
@@ -2657,6 +2972,8 @@ STATUS_HTML = r"""<!doctype html>
   $('btnStop').onclick = async () => { await api('/api/dl/stop', {}); refresh(); };
   $('btnThreads').onclick = async () => { await api('/api/dl/threads', { threads: parseInt($('threads').value, 10) }); $('threads').blur(); refresh(); };
   $('btnRetry').onclick = async () => { await api('/api/dl/retry-failed', {}); refresh(); };
+  $('btnHarvest').onclick = async () => { const r = await api('/api/harvest/start', { mode: 'all' }); if (r.error) alert(r.error); refresh(); };
+  $('btnHarvestStop').onclick = async () => { await api('/api/harvest/stop', {}); refresh(); };
   $('btnDirApply').onclick = async () => {
     $('dirMsg').textContent = 'проверяю...';
     const r = await api('/api/settings/files-dir', { dir: $('dirInput').value });

@@ -2,3 +2,10 @@
 **/.DS_Store
 __pycache__/
 *.py[cod]
+ffmpeg_bin/
+venv/
+.venv/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
